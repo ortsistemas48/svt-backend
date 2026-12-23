@@ -32,7 +32,9 @@ LOSS_MANUAL = "Baja Manual"
 LOSS_REASONS = (LOSS_ABANDONO, LOSS_CONDICIONAL, LOSS_RECHAZADO, LOSS_MANUAL)
 
 
-async def sticker_was_applied(conn, *, car_id: int, before_application_id: int) -> bool:
+async def sticker_was_applied(
+    conn, *, car_id: int, before_application_id: int | None = None
+) -> bool:
     """
     ¿Alguna revisión previa del auto dejó la oblea pegada en el parabrisas?
 
@@ -43,10 +45,10 @@ async def sticker_was_applied(conn, *, car_id: int, before_application_id: int) 
     contarlo como pegada hacía que la oblea de la revisión siguiente no se diera
     de baja y quedara 'En Uso' para siempre.
 
-    Solo mira revisiones anteriores a `before_application_id`, que es la que se
-    está por resolver.
+    Con `before_application_id` (la revisión que se está por resolver) solo mira las
+    anteriores a esa. Sin él mira todas las completadas del auto.
     """
-    if not car_id or not before_application_id:
+    if not car_id:
         return False
 
     return await conn.fetchval(
@@ -55,7 +57,7 @@ async def sticker_was_applied(conn, *, car_id: int, before_application_id: int) 
             SELECT 1
             FROM applications a
             WHERE a.car_id = $1
-              AND a.id < $2
+              AND ($2::bigint IS NULL OR a.id < $2)
               AND a.status = 'Completado'
               AND a.is_deleted IS NOT TRUE
               AND (
@@ -135,6 +137,50 @@ async def record_sticker_loss(conn, *, sticker_id: int, reason: str, **kwargs) -
     return await record_sticker_event(
         conn, sticker_id=sticker_id, event=EVENT_LOST, reason=reason, **kwargs
     )
+
+
+async def discard_sticker_on_rejection(conn, *, application_id: int) -> bool:
+    """
+    Da de baja la oblea del auto de una revisión que dio Rechazado, salvo que una
+    revisión previa ya la haya dejado pegada en el parabrisas (`sticker_was_applied`).
+
+    Llamar dentro de la misma transacción que pasa la revisión a 'Completado': si se
+    hace aparte y falla, queda una revisión Rechazada con la oblea 'En Uso'.
+
+    Devuelve True si la oblea pasó a 'No Disponible' en esta llamada.
+    """
+    row = await conn.fetchrow(
+        """
+        SELECT a.car_id, s.id AS sticker_id, s.status
+        FROM applications a
+        JOIN cars c     ON c.id = a.car_id
+        JOIN stickers s ON s.id = c.sticker_id
+        WHERE a.id = $1
+        FOR UPDATE OF s
+        """,
+        application_id,
+    )
+    if not row or row["status"] == "No Disponible":
+        return False
+
+    if await sticker_was_applied(
+        conn, car_id=row["car_id"], before_application_id=application_id
+    ):
+        return False
+
+    await conn.execute(
+        "UPDATE stickers SET status = 'No Disponible' WHERE id = $1",
+        row["sticker_id"],
+    )
+    await record_sticker_loss(
+        conn,
+        sticker_id=row["sticker_id"],
+        reason=LOSS_RECHAZADO,
+        application_id=application_id,
+        car_id=row["car_id"],
+        status_before=row["status"],
+    )
+    return True
 
 
 async def record_sticker_release(conn, *, sticker_id: int, **kwargs) -> int | None:

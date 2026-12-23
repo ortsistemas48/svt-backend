@@ -26,7 +26,7 @@ except Exception:
 
 from app.jobs import new_job, get_job, run_job
 from app.email import send_certificate_email
-from app.sticker_events import record_sticker_loss, sticker_was_applied, LOSS_RECHAZADO
+from app.sticker_events import discard_sticker_on_rejection
 import logging
 
 log = logging.getLogger(__name__)
@@ -1137,6 +1137,10 @@ async def _update_application_status_to_completed(app_id: int, resultado: str, i
     """
     Actualiza el estado de la aplicación a "Completado" con transacción explícita,
     verificación y reintentos para asegurar que siempre se actualice correctamente.
+
+    Si el resultado es Rechazado, la baja de la oblea va en la misma transacción: antes
+    se hacía en segundo plano después de subir el PDF, y si la subida fallaba quedaba la
+    revisión Rechazada con la oblea 'En Uso'.
     
     Args:
         app_id: ID de la aplicación
@@ -1182,6 +1186,9 @@ async def _update_application_status_to_completed(app_id: int, resultado: str, i
                             app_id,
                         )
                     
+                    if updated_row and resultado == "Rechazado":
+                        await discard_sticker_on_rejection(conn, application_id=app_id)
+
                     # Verificar que la actualización se completó correctamente
                     if updated_row and updated_row["status"] == "Completado":
                         update_success = True
@@ -1612,50 +1619,7 @@ async def _update_application_background(app_id: int, pdf_bytes: bytes, file_nam
     Actualiza la aplicación en segundo plano (el PDF ya fue subido).
     """
 
-    # Si da Rechazado, la oblea se pierde salvo que ya esté pegada en el parabrisas.
-    # Casos cubiertos:
-    # 1. Primera revisión da Rechazado → marca sticker como No Disponible
-    # 2. Primera revisión Condicional, segunda Rechazado → marca sticker como No Disponible
-    # 3. Si una revisión previa dejó la oblea pegada (Apto, o Condicional con segunda
-    #    revisión hecha) → NO marca, la oblea se queda en uso
-    # 4. Si ya había dado Rechazado antes → no modifica el sticker (ya debería estar No Disponible)
-    condicion = metadata["condicion"]
     row = metadata["row"]
-    try:
-        async with get_conn_ctx() as conn:
-            if condicion == "Rechazado" and row.get("sticker_id"):
-                # Obtener el car_id de la aplicación actual
-                car_id_result = await conn.fetchval(
-                    "SELECT car_id FROM applications WHERE id = $1",
-                    app_id
-                )
-
-                if car_id_result:
-                    # Antes se contaban las revisiones previas completadas, pero eso daba
-                    # por pegada la oblea de un 'Condicional Vencido', que nunca se pegó.
-                    if not await sticker_was_applied(
-                        conn, car_id=car_id_result, before_application_id=app_id
-                    ):
-                        # Estado e historial en la misma transacción, para que no diverjan
-                        async with conn.transaction():
-                            status_before = await conn.fetchval(
-                                "SELECT status FROM stickers WHERE id = $1",
-                                row["sticker_id"]
-                            )
-                            await conn.execute(
-                                "UPDATE stickers SET status = 'No Disponible' WHERE id = $1",
-                                row["sticker_id"]
-                            )
-                            await record_sticker_loss(
-                                conn,
-                                sticker_id=row["sticker_id"],
-                                reason=LOSS_RECHAZADO,
-                                application_id=app_id,
-                                car_id=car_id_result,
-                                status_before=status_before,
-                            )
-    except Exception as e:
-        log.exception("Error actualizando sticker para aplicación %s: %s", app_id, e)
 
     # Actualizar inspección (created_at y expiration_date)
     insp = metadata["insp"]
@@ -1676,8 +1640,8 @@ async def _update_application_background(app_id: int, pdf_bytes: bytes, file_nam
     except Exception as e:
         log.exception("Error actualizando inspección para aplicación %s: %s", app_id, e)
 
-    # El estado de la aplicación ya se actualizó cuando se creó el PDF
-    # Aquí solo se actualizan otros datos (sticker, inspección, email)
+    # El estado de la aplicación ya se actualizó cuando se creó el PDF,
+    # junto con la oblea. Aquí solo se actualizan otros datos (inspección, email)
 
     # Enviar email si hay email del owner
     email_owner = metadata.get("email_owner")
@@ -1813,48 +1777,9 @@ async def _do_generate_certificate(app_id: int, payload: dict):
             app_id
         )
         
-        # Determinar si es segunda inspección antes de actualizar sticker
+        # Determinar si es segunda inspección
         is_second_inspection = bool(insp and insp.get("is_second"))
         
-        # Si da Rechazado, la oblea se pierde salvo que ya esté pegada en el parabrisas.
-        # Casos cubiertos:
-        # 1. Primera revisión da Rechazado → marca sticker como No Disponible
-        # 2. Primera revisión Condicional, segunda Rechazado → marca sticker como No Disponible
-        # 3. Si una revisión previa dejó la oblea pegada (Apto, o Condicional con segunda
-        #    revisión hecha) → NO marca, la oblea se queda en uso
-        # 4. Si ya había dado Rechazado antes → no modifica el sticker (ya debería estar No Disponible)
-        if condicion == "Rechazado" and row.get("sticker_id"):
-            # Obtener el car_id de la aplicación actual
-            car_id_result = await conn.fetchval(
-                "SELECT car_id FROM applications WHERE id = $1",
-                app_id
-            )
-
-            if car_id_result:
-                # Antes se contaban las revisiones previas completadas, pero eso daba
-                # por pegada la oblea de un 'Condicional Vencido', que nunca se pegó.
-                if not await sticker_was_applied(
-                    conn, car_id=car_id_result, before_application_id=app_id
-                ):
-                    # Estado e historial en la misma transacción, para que no diverjan
-                    async with conn.transaction():
-                        status_before = await conn.fetchval(
-                            "SELECT status FROM stickers WHERE id = $1",
-                            row["sticker_id"]
-                        )
-                        await conn.execute(
-                            "UPDATE stickers SET status = 'No Disponible' WHERE id = $1",
-                            row["sticker_id"]
-                        )
-                        await record_sticker_loss(
-                            conn,
-                            sticker_id=row["sticker_id"],
-                            reason=LOSS_RECHAZADO,
-                            application_id=app_id,
-                            car_id=car_id_result,
-                            status_before=status_before,
-                        )
-
         # Actualizar created_at de la inspección a la fecha actual (zona horaria Argentina)
         if insp and insp.get("id"):
             await conn.execute(

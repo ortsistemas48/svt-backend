@@ -4,6 +4,7 @@ from app.db import get_conn_ctx
 from app.sticker_events import (
     record_sticker_loss,
     record_sticker_release,
+    sticker_was_applied,
     LOSS_MANUAL,
 )
 from datetime import date, datetime
@@ -15,6 +16,52 @@ def _norm_plate(p: str | None) -> str | None:
     if not p:
         return None
     return p.strip().upper().replace("-", "").replace(" ", "")
+
+
+async def _retire_replaced_sticker(conn, *, license_plate: str, new_sticker_id: int) -> None:
+    """
+    Si el auto ya tiene otra oblea, resuelve su estado antes de reemplazarla. Sin esto
+    quedaba 'En Uso' sin ningún auto vinculado.
+
+    - Nunca se pegó: vuelve a 'Disponible'.
+    - Una revisión previa la dejó pegada en el parabrisas: pasa a 'No Disponible', para
+      que no se asigne a otro vehículo.
+    - Ya estaba 'No Disponible': no se toca.
+
+    Llamar dentro de la transacción que asigna la oblea nueva, antes de pisar
+    cars.sticker_id.
+    """
+    old = await conn.fetchrow(
+        """
+        SELECT c.id AS car_id, s.id AS sticker_id, s.status
+        FROM cars c
+        JOIN stickers s ON s.id = c.sticker_id
+        WHERE c.license_plate = $1
+        FOR UPDATE
+        """,
+        license_plate,
+    )
+    if not old or old["sticker_id"] == new_sticker_id or old["status"] == "No Disponible":
+        return
+
+    event = dict(
+        sticker_id=old["sticker_id"],
+        car_id=old["car_id"],
+        status_before=old["status"],
+        created_by=g.get("user_id"),
+    )
+    if await sticker_was_applied(conn, car_id=old["car_id"]):
+        await conn.execute(
+            "UPDATE stickers SET status = 'No Disponible' WHERE id = $1",
+            old["sticker_id"],
+        )
+        await record_sticker_loss(conn, reason=LOSS_MANUAL, **event)
+    else:
+        await conn.execute(
+            "UPDATE stickers SET status = 'Disponible' WHERE id = $1",
+            old["sticker_id"],
+        )
+        await record_sticker_release(conn, **event)
 
 
 @stickers_bp.route("/available", methods=["GET"])
@@ -192,20 +239,37 @@ async def assign_sticker_to_car():
 
     async with get_conn_ctx() as conn:
         async with conn.transaction():
-            ok = await conn.fetchval(
+            # FOR UPDATE: dos asignaciones simultáneas no pueden tomar la misma oblea
+            sticker = await conn.fetchrow(
                 """
-                SELECT CASE WHEN COUNT(*)>0 THEN true ELSE false END
+                SELECT s.status
                 FROM stickers s
                 JOIN sticker_orders so ON so.id = s.sticker_order_id
-                LEFT JOIN cars c        ON c.sticker_id = s.id
                 WHERE s.id = $1
-                  AND (c.id IS NULL OR c.license_plate = $2)
-                  AND ($3::bigint IS NULL OR so.workshop_id = $3)
+                  AND ($2::bigint IS NULL OR so.workshop_id = $2)
+                FOR UPDATE OF s
                 """,
-                sticker_id, license_plate, workshop_id
+                sticker_id, workshop_id
             )
-            if not ok:
-                return jsonify({"error": "Oblea inválida o ya asignada"}), 400
+            if not sticker:
+                return jsonify({"error": "Oblea inválida"}), 400
+
+            assigned_plate = await conn.fetchval(
+                "SELECT license_plate FROM cars WHERE sticker_id = $1", sticker_id
+            )
+            if assigned_plate is not None and assigned_plate != license_plate:
+                return jsonify({"error": "Oblea ya asignada a otro vehículo"}), 409
+
+            # Solo se asignan obleas 'Disponible'. Única excepción: repetir la
+            # asignación de la oblea que este mismo auto ya tiene 'En Uso'.
+            status = str(sticker["status"] or "").strip().lower()
+            already_own = assigned_plate == license_plate and status == "en uso"
+            if status != "disponible" and not already_own:
+                return jsonify({"error": f"Oblea no disponible, estado actual: {sticker['status']}"}), 409
+
+            await _retire_replaced_sticker(
+                conn, license_plate=license_plate, new_sticker_id=sticker_id
+            )
 
             car_id = await conn.fetchval(
                 """
@@ -257,7 +321,10 @@ async def unassign_sticker_from_car():
                 license_plate
             )
 
-            if set_available and old_sticker:
+            if status_before == "No Disponible":
+                # Ya estaba dada de baja (ej: Rechazado): solo se desvincula del auto
+                pass
+            elif set_available and old_sticker:
                 await conn.execute(
                     "UPDATE stickers SET status = 'Disponible' WHERE id = $1",
                     old_sticker
@@ -289,11 +356,18 @@ async def unassign_sticker_from_car():
 @stickers_bp.route("/<int:sticker_id>/mark-used", methods=["POST"])
 async def mark_sticker_as_used(sticker_id: int):
     async with get_conn_ctx() as conn:
-        await conn.execute(
-            "UPDATE stickers SET status = 'En Uso' WHERE id = $1",
+        updated_id = await conn.fetchval(
+            """
+            UPDATE stickers SET status = 'En Uso'
+            WHERE id = $1 AND lower(status) IS DISTINCT FROM 'no disponible'
+            RETURNING id
+            """,
             sticker_id
         )
-        
+
+    if not updated_id:
+        return jsonify({"error": "La oblea no existe o está No Disponible"}), 409
+
     return jsonify({"ok": True, "sticker_id": sticker_id, "status": "En Uso"}), 200
 
 
@@ -872,6 +946,10 @@ async def assign_by_number():
                     "UPDATE sticker_orders SET amount = COALESCE(amount, 0) + 1 WHERE id = $1",
                     order_id
                 )
+
+            await _retire_replaced_sticker(
+                conn, license_plate=license_plate, new_sticker_id=sticker_id
+            )
 
             car_id = await conn.fetchval(
                 """

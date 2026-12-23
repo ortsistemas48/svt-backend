@@ -309,12 +309,17 @@ async def add_or_update_car(app_id):
                 JOIN sticker_orders so ON so.id = s.sticker_order_id
                 LEFT JOIN cars c        ON c.sticker_id = s.id
                 WHERE s.id = $1
-                AND (c.id IS NULL OR c.license_plate = $2);
+                -- Disponible, o la que este mismo auto ya tiene. Una 'No Disponible' nunca
+                -- se reutiliza, aunque siga vinculada al auto (caso Rechazado).
+                AND (
+                  (c.id IS NULL AND lower(s.status) = 'disponible')
+                  OR (c.license_plate = $2 AND lower(s.status) IS DISTINCT FROM 'no disponible')
+                );
                 """,
                 sticker_id, license_plate
             )
             if not ok:
-                return jsonify({"error": "Oblea inválida o ya asignada"}), 400
+                return jsonify({"error": "Oblea inválida, no disponible o ya asignada"}), 400
 
 
         async with conn.transaction():
@@ -403,17 +408,23 @@ async def add_or_update_car(app_id):
             # Actualizar estados de stickers
             # 1. Liberar el sticker anterior (si existe) - ponerlo como Disponible
             if old_sticker_id and old_sticker_id != sticker_id:
-                await conn.execute(
-                    "UPDATE stickers SET status = 'Disponible' WHERE id = $1",
+                # Una oblea dada de baja no vuelve a Disponible por cambiar de vehículo
+                released_id = await conn.fetchval(
+                    """
+                    UPDATE stickers SET status = 'Disponible'
+                    WHERE id = $1 AND lower(status) IS DISTINCT FROM 'no disponible'
+                    RETURNING id
+                    """,
                     old_sticker_id
                 )
-                await record_sticker_release(
-                    conn,
-                    sticker_id=old_sticker_id,
-                    application_id=app_id,
-                    car_id=old_car_id,
-                    created_by=g.get("user_id"),
-                )
+                if released_id:
+                    await record_sticker_release(
+                        conn,
+                        sticker_id=old_sticker_id,
+                        application_id=app_id,
+                        car_id=old_car_id,
+                        created_by=g.get("user_id"),
+                    )
 
             # 2. Marcar el nuevo sticker (del request) como En Uso
             if sticker_id:
